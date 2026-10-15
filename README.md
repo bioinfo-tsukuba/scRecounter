@@ -23,8 +23,7 @@ A Nextflow pipeline to re-process single-cell RNA-seq data from the Sequence Rea
     * Determine the "best" STAR parameters by mapping the reads using various parameter combinations
       * Parameters: version of cell barcodes, cell barcode length, UMI length, strand, STAR reference index
       * The STAR parameters are selected based on the fraction of valid barcodes
-    * Download all reads with `fasterq-dump`
-      * If download fails, try again with `fastq-dump` using a max of `fallback_max_spots` reads (see `nextflow.config`)
+    * Download all reads: `prefetch` the run once, then `fasterq-dump`; if that does not yield valid paired reads, `fastq-dump` on the same prefetched run (no spot cap; see `bin/fq-dump.py`)
     * Map the reads with STARsolo using the "best" STAR parameters
   * Track individual accession results and completion status in SQL
 
@@ -37,12 +36,9 @@ bioRxiv 2025.02.27.640494; doi: [https://doi.org/10.1101/2025.02.27.640494](http
 
 # Installation
 
-## Conda & mamba install
+## Conda install
 
-`mamba` is needed to run the pipeline. 
-It is a faster version of `conda`. 
-`mamba` can be installed via `conda`. 
-You can use `conda` instead of `mamba` if you prefer.
+The pipeline creates its conda environments with `conda` (`conda.useMamba = false` in `-profile conda`).
 
 ## Nextflow install
 
@@ -67,31 +63,28 @@ git clone https://github.com/bioinfo-tsukuba/scRecounter \
 
 ### Pipeline conda environments (if running locally)
 
-The pipeline uses conda environments to manage dependencies. 
-Nextflow will automatically create the environments as long as `mamba` is installed.
+The pipeline uses conda environments to manage dependencies (`envs/download.yml`, `envs/star.yml`, `envs/tracker.yml`).
+Nextflow creates them on the first run in `/home/<user>/nextflow/conda-cache/scRecounter`.
 
-**Note:** it can take a while to create the environments, even with `mamba`.
+**Note:** it can take a while to create the environments.
 
 # Usage
 
 ## Configuration Parameters
 
 Key parameters in `nextflow.config`:
-- `max_samples`: Maximum number of samples to process (default: 3)
 - `max_accessions`: Maximum accessions per sample for STAR parameter testing (default: 1) 
 - `max_spots`: Maximum reads for STAR parameter assessment (default: 1,000,000)
 - `max_sra_size`: Maximum SRA file size in GB to process (default: 300GB)
 - `min_read_len`: Minimum read length threshold (default: 26bp)
-- `organisms`: Target organisms when pulling from database (default: "human,mouse")
+- `publish_mode`: `publishDir` mode (default: `copy`; `-profile lustre` sets `link`)
 
 ## Input Files
 
 ### Accessions table (Required)
 
-CSV file listing samples and their associated SRA experiment accessions.
-
-> Not required if pulling accessions from the scRecounter SQL database.
-  Leave `--accessions` empty or omit it to use database accessions.
+CSV file listing samples and their associated SRA experiment accessions, given with `--accessions`
+(the pipeline stops if it is missing).
 
 Example format:
 
@@ -182,39 +175,31 @@ LOCAL_DB_PASSWORD=PASSWORD
 LOCAL_DB_PORT=PORT_ID
 ```
 
-4. **Enable tracking:**
-Process tracking is currently implemented but commented out in `main.nf`. To enable, uncomment the relevant PROCESS_TRACKER sections.
-
-For detailed process tracking documentation, see [PROCESS_TRACKER_INTEGRATION.md](./PROCESS_TRACKER_INTEGRATION.md).
+Process tracking is always on: `main.nf` runs `PROCESS_TRACKER_START` / `PROCESS_TRACKER_FINISH` for every accession.
+For details (status values, duplicate check, resume), see [PROCESS_TRACKER_INTEGRATION.md](./PROCESS_TRACKER_INTEGRATION.md).
 
 ## Running the Pipeline
 
 ### Basic Usage
 
-**Local execution with provided accessions:**
-### Run command example in Cell-IO mapping
-**Small test:**
-Use sample ID
+The command used for the Cell-IO mapping on HOKUSAI (one run per unit of accessions):
+
 ```bash
-nextflow run main.nf \
-  -work-dir tmp/work \
-  -profile conda,trace,report,vm,vm_dev,dev,acc_dev_problems
-  --barcodes     path/to/barcodes.csv     \
-  --star_indices path/to/star_indices.csv \
-  --accessions   data/accessions_small_n3.csv \
+nextflow -log OUTPUTDIR.log run main.nf \
+  -work-dir      WORKDIR \
+  -c             config/resources.config \
+  -profile       conda,trace,report,vm_resilient,lustre \
+  --barcodes     data/my_barcodes.csv \
+  --star_indices data/my_star_indices.csv \
+  --accessions   ACCESSIONS.csv \
   --output_dir   OUTPUTDIR
 ```
 
-Use URL
-```bash
-nextflow run main.nf \
-  -work-dir tmp/work \
-  -profile conda,trace,report,vm,vm_dev,dev,acc_dev_problems
-  --barcodes     path/to/barcodes.csv     \
-  --star_indices path/to/star_indices.csv \
-  --accessions   data/accessions_url_n6.csv \
-  --output_dir   OUTPUTDIR
-```
+- `config/resources.config` sets the local executor limits (cpus / memory of the machine).
+- `-profile vm_resilient` retries the per-accession processes twice and then skips only the failed task.
+- Add `-resume <session id>` to continue an interrupted run from the Nextflow cache.
+
+Profiles kept in `config/profiles.config`: `conda`, `trace`, `report`, `vm_resilient`, `lustre`.
 
 ### Running on a Lustre filesystem (e.g. HOKUSAI): publish via hardlink
 

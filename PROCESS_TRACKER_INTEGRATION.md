@@ -1,176 +1,73 @@
-# ProcessTracker統合ガイド
+# ProcessTracker（実行状況の記録）
 
-このドキュメントでは、scRecounterワークフローにProcessTrackerを統合する方法について説明します。
+scRecounter は、各 Run の処理の状況をローカルの PostgreSQL（表 `experiment_process`）に記録します。
+この記録は常に有効で、`main.nf` が `PROCESS_TRACKER_START` / `PROCESS_TRACKER_FINISH` と、終了時の後始末（`workflow.onComplete`）を呼びます。
 
-## 概要
+## 記録の単位
 
-ProcessTrackerは、scRecounterの実行状況をローカルPostgreSQLデータベースに記録するシステムです。**1つのExperimental IDにつき1レコード**で、各実験の開始・終了時刻、ステータス、エラーメッセージなどを追跡できます。
+- 1 行 = 1 つの Run（accession）× 1 つの処理の版。
+- `id` は `<experiment_id>_<process_type>_<process_id>`。
+  - `experiment_id` は `<sample>_<accession>`（例: `SRX22716300_SRR27024456`）。
+  - `process_type` は常に `scRecounter`。
+  - `process_id` は `VERSION` ファイルの中身（例: `version_1_2`）。
+- `status`: `2` = 実行中（または中断）、`0` = 成功、`1` = 失敗。
 
-### 記録単位
-- **1つのExperimental ID** = **1つのscRecounter処理** = **1レコード**
-- process_typeは常に`"scRecounter"`
-- エラー処理では直近に出力されたエラーメッセージを格納
+## 流れ
 
-## 現在の実装状況
+| 段階 | スクリプト | すること |
+| --- | --- | --- |
+| 開始 | `bin/process_tracker_start.py`（process `PROCESS_TRACKER_START`） | 同じ `id` で `status = 0` の行があれば `SKIP` を出し、その Run は処理しない。無ければ `PROCEED` を出し、`status = 2` の行を書く（`status = 1` / `2` の行は上書きする。`status = 0` の行は上書きしない） |
+| 終了 | `bin/process_tracker_finish.py`（process `PROCESS_TRACKER_FINISH`） | STAR の結果に応じて `status` を `0` か `1` にし、終了時刻を書く。SRA ファイルが `max_sra_size` を超えて外した Run は `1` |
+| 後始末 | `bin/process_tracker_interrupt.py`（`workflow.onComplete`） | その起動の開始時刻より後に始まり、`status = 2` のまま残った行を `1` にする（`errorStrategy 'ignore'` などで途中で落ちた Run） |
 
-ProcessTracker統合は**コメントアウトされた状態**で実装されています。実際に使用するには、該当箇所のコメントを外す必要があります。
+- 重複の判定は、その計算機のローカルの DB だけを見ます。別の計算機の DB にある成功は見えません。
+- `-resume` で再開すると、`PROCESS_TRACKER_START` はキャッシュから再利用されるので、開始の行は書き直されません。
 
-## 有効化手順
+## 準備
 
-### 1. ローカルPostgreSQLデータベースのセットアップ
+### 1. PostgreSQL
+
+`docker-compose.yml` で立ち上げる例（README の「Process Tracking Setup」も参照）:
 
 ```bash
-# PostgreSQLをインストール（Ubuntu/Debian）
-sudo apt update
-sudo apt install postgresql postgresql-contrib
-
-# データベースとユーザーを作成
-sudo -u postgres createdb experimentprocess
-sudo -u postgres createuser cellio
-sudo -u postgres psql -c "ALTER USER cellio PASSWORD 'cEllIo_process';"
-sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE experimentprocess TO cellio;"
+docker pull postgres:16
+docker compose up -d
 ```
 
-### 2. 環境設定
-
-`.env.local`ファイルが既に存在します：
+### 2. 表と利用者
 
 ```bash
+psql "host=localhost user=admin dbname=appdb password=<ADMIN_PASSWORD>" -c "CREATE USER <USER> WITH PASSWORD '<PASSWORD>';"
+psql "host=localhost user=admin dbname=appdb password=<ADMIN_PASSWORD>" -c "CREATE TABLE IF NOT EXISTS public.experiment_process (id text primary key, experiment_id text, srx_accession text, organism text, analysis_date date, process_type text, status integer, start_datetime timestamp, finish_datetime timestamp, path text, process_id text, accessions_file text);"
+psql "host=localhost user=admin dbname=appdb password=<ADMIN_PASSWORD>" -c "GRANT SELECT, INSERT, UPDATE, DELETE ON public.experiment_process TO <USER>;"
+```
+
+- `srx_accession` の列には、実際には Run の accession（SRR など）が入ります。
+
+### 3. 接続の設定
+
+リポジトリの直下に `.env.local` を置きます（`bin/db_utils.py` の `db_connect_local()` が読みます）。
+
+```
 LOCAL_DB_HOST=localhost
-LOCAL_DB_NAME=experimentprocess
-LOCAL_DB_USER=cellio
-LOCAL_DB_PASSWORD=cEllIo_process
+LOCAL_DB_NAME=<DB_NAME>
+LOCAL_DB_USER=<USER>
+LOCAL_DB_PASSWORD=<PASSWORD>
 LOCAL_DB_PORT=5432
 ```
 
-### 3. ProcessTracker統合の有効化
-
-以下のファイルでコメントアウトされたコードを有効化してください：
-
-#### main.nf
-```groovy
-// 以下のコメントを外す
-experiment_id = "${workflow.runName}_${workflow.start.format('yyyyMMdd_HHmmss')}"
-process_type = "scRecounter"
-process_id = "version_0.1"
-
-// Start process tracking
-"""
-python3 ${projectDir}/bin/process_tracker_start.py \\
-    --experiment_id ${experiment_id} \\
-    --process_type ${process_type} \\
-    --process_id ${process_id}
-"""
-
-// workflow.onCompleteセクションのコメントも外す
-```
-
-**注意**: ワークフローファイル（workflows/）にはサブプロセストラッキングのコードは含まれていません。メインワークフローのみでトラッキングを行います。
-
-## 使用方法
-
-### ProcessTrackerの直接使用
-
-```python
-from process_tracker import ProcessTracker
-
-# 初期化（自動的にローカルDBに接続）
-tracker = ProcessTracker()
-
-# プロセス開始
-process_id = tracker.start_process(
-    experiment_id="test_exp_001",
-    process_type="scRecounter",
-    process_id="version_0.1"
-)
-
-# プロセス完了
-tracker.finish_process(
-    experiment_id="test_exp_001",
-    process_type="scRecounter", 
-    process_id="version_0.1",
-    status=0  # 0=成功, 1=エラー
-)
-```
-
-### コマンドライン使用
-
-```bash
-# プロセス開始
-python3 bin/process_tracker_start.py \\
-    --experiment_id "test_exp_001" \\
-    --process_type "scRecounter" \\
-    --process_id "version_0.1"
-
-# プロセス完了
-python3 bin/process_tracker_finish.py \\
-    --experiment_id "test_exp_001" \\
-    --process_type "scRecounter" \\
-    --process_id "version_0.1" \\
-    --status 0
-```
-
-## データベーススキーマ
-
-ProcessTrackerは以下のテーブル構造を使用します：
+## 状況の確かめ方
 
 ```sql
-CREATE TABLE IF NOT EXISTS experiment_process (
-    id INTEGER PRIMARY KEY,
-    experiment_id VARCHAR(50) NOT NULL,
-    srx_accession VARCHAR(50),
-    organism VARCHAR(50),
-    analysis_date DATE,
-    process_type VARCHAR(50) NOT NULL,
-    status INTEGER DEFAULT NULL,  -- NULL=実行中, 0=成功, 1=エラー
-    start_datetime TIMESTAMP,
-    finish_datetime TIMESTAMP,
-    path VARCHAR(500),
-    process_id VARCHAR(100),
-    error_message TEXT
-);
+-- 実行中（または中断）の Run
+SELECT experiment_id, start_datetime FROM experiment_process WHERE status = 2 ORDER BY start_datetime DESC;
+-- 失敗した Run
+SELECT experiment_id, finish_datetime FROM experiment_process WHERE status = 1 ORDER BY finish_datetime DESC;
+-- 版ごとの件数
+SELECT process_id, status, COUNT(*) FROM experiment_process GROUP BY process_id, status ORDER BY 1, 2;
 ```
 
-## 監視とクエリ
+## 注意
 
-### 実行中プロセスの確認
-
-```python
-tracker = ProcessTracker()
-
-# 実行中プロセス一覧
-running = tracker.get_pending_processes()
-print(running)
-
-# 失敗したプロセス一覧  
-failed = tracker.get_failed_processes()
-print(failed)
-
-# 成功したプロセス一覧
-successful = tracker.get_successful_processes()
-print(successful)
-```
-
-## トラブルシューティング
-
-### データベース接続エラー
-- PostgreSQLサービスが起動していることを確認
-- `.env.local`の設定値が正しいことを確認
-- データベースとユーザーが作成されていることを確認
-
-### テーブル作成エラー
-- ProcessTrackerは初回実行時に自動的にテーブルを作成します
-- 権限エラーが発生した場合は、ユーザー権限を確認してください
-
-## エラー処理の特徴
-
-- **包括的なエラー収集**: `workflow.errorMessage`と`workflow.errorReport`の両方を収集
-- **直近エラーの保存**: 各Experimental IDに対して最も直近のエラーメッセージを格納
-- **エラー情報の統合**: 複数のエラーソースを`|`で結合して保存
-
-## 注意事項
-
-- 現在の実装はローカルPostgreSQLのみをサポートしています
-- GCP Cloud SQL関連のコードはコメントアウトされています  
-- ProcessTracker統合はオプションです。コメントアウトしたままでもワークフローは正常に動作します
-- **1つのExperimental IDにつき1レコード**のみ作成されます（サブプロセストラッキングなし）
+- ローカルの PostgreSQL だけに対応しています（GCP Cloud SQL への接続のコードは使われていません）。
+- `.env.local` に接続情報を書くので、git には入れないでください。
