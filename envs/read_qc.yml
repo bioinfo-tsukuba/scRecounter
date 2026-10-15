@@ -1,8 +1,0 @@
-name: read_qc
-channels:
-  - conda-forge
-  - bioconda
-dependencies:
-  - python=3.11
-  - pandas=2.2
-  - seqkit=2.8
