@@ -1,5 +1,4 @@
 // Subworkflows
-include { DB_ACC_WF } from './workflows/db_acc.nf'
 include { STAR_PARAMS_WF } from './workflows/star_params.nf'
 include { STAR_FULL_WF } from './workflows/star_full.nf'
 include { SRA_STAT } from './lib/utils.nf'
@@ -17,18 +16,11 @@ workflow {
     process_type = "scRecounter"
     process_id = _process_id
 
-    // Debug: Print version being used
-    println "DEBUG: Using process_id: ${process_id}"
-    
+    // Accessions come only from the --accessions CSV (the SRA / DB input was removed)
     if (params.accessions == "" || params.accessions == true) {
-        // Obtain accessions from SRA
-        println "No accessions provided. Accessions will be obtained from SRA."
-        // ch_accessions = DB_ACC_WF()
-    } else {
-        // Use the provided accessions
-        println "Using provided accessions."
-        ch_accessions = Channel.fromPath(params.accessions, checkIfExists: true)
+        error "No accessions provided: run with --accessions <csv>"
     }
+    ch_accessions = Channel.fromPath(params.accessions, checkIfExists: true)
 
     // read accessions file
     ch_accessions = readAccessions(ch_accessions)
@@ -53,8 +45,7 @@ workflow {
     ch_sra_stat = SRA_STAT(ch_accessions_filtered)
     ch_accessions = addStats(ch_accessions_filtered, ch_sra_stat)
 
-    // filter out any accessions with max SRA file size greater than the user-specified size
-    // ch_accessions = ch_accessions.filter { it[4] <= params.max_sra_size }
+    // split off accessions whose SRA file is larger than params.max_sra_size (recorded as status 1)
     ch_accessions
         .branch { 
             too_large: it[4] > params.max_sra_size

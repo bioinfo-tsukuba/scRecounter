@@ -76,56 +76,8 @@ workflow STAR_PARAMS_WF{
         "Selected parameter set for ${sample}:\n - barcodes: ${barcodes_name}\n - STAR index: ${star_index_name}\n - Barcode length: ${cb_len}\n - UMI length: ${umi_len}\n - Strand: ${strand}\n"
     }
 
-    // Save the final STAR parameters to the database
-    // STAR_SAVE_FINAL_PARAMS(ch_star_params)
-
     emit:
     star_params = ch_star_params
-}
-
-// Set STAR parameters based on valid barcodes
-def saveAsFinalParams(sample, filename) {
-    if (filename.endsWith(".csv") || filename.endsWith(".json")){
-        filename = filename.tokenize("/").last()
-        return "STAR/${sample}/${filename}"
-    }
-    return null
-}
-
-process STAR_SAVE_FINAL_PARAMS {
-    publishDir file(params.output_dir), mode: params.publish_mode, overwrite: true, saveAs: { filename -> saveAsFinalParams(sample, filename) }
-    publishDir file(params.output_dir), mode: params.publish_mode, overwrite: true, saveAs: { filename -> saveAsLog(filename, sample) }
-    label "star_env"
-    errorStrategy { task.attempt <= maxRetries ? 'retry' : 'ignore' }
-    disk 10.GB
-
-    input:
-    tuple val(sample), val(barcodes), val(star_index), val(cell_barcode_length), val(umi_length), val(strand)
-
-    output:
-    path "star_params.csv",     emit: "csv"
-    path "${task.process}.log", emit: "log"
-
-    script:
-    """
-    export GCP_SQL_DB_HOST="${params.db_host}"
-    export GCP_SQL_DB_NAME="${params.db_name}"
-    export GCP_SQL_DB_USERNAME="${params.db_username}"
-
-    upload-final-star-params.py \\
-      --sample ${sample} \\
-      --barcodes ${barcodes} \\
-      --star-index ${star_index} \\
-      --cell-barcode-length ${cell_barcode_length} \\
-      --umi-length ${umi_length} \\
-      --strand ${strand} \\
-      2>&1 | tee ${task.process}.log
-    """
-
-    stub:
-    """
-    touch star_params.csv ${task.process}.log
-    """
 }
 
 // Set STAR parameters based on valid barcodes
@@ -203,11 +155,6 @@ process STAR_FORMAT_PARAMS {
       $star_summary \\
       2>&1 | tee ${task.process}:\${STAR_INDEX}:\${BARCODES_FILE}:${params.strand}.log
     """
-}
-
-// Set STAR parameters based on valid barcodes
-def saveAsValid(sample, filename) {
-    return "param_search/${filename}"
 }
 
 // Run STAR alignment on subsampled reads with various parameters to determine which parameters produce the most valid barcodes

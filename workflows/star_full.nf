@@ -46,14 +46,6 @@ workflow STAR_FULL_WF{
             }
             return results
         }
-    
-    // 既存互換性のためのsample集約結果（成功のみ）
-    success_results = individual_results
-        .filter { sample, accession, status -> status == 0 }
-        .groupTuple(by: 0)
-        .map { sample, accessions, statuses -> 
-            [sample, accessions[0], 0]  // 代表accessionを使用
-        }
 }
 
 process STAR_FULL {
